@@ -26,12 +26,7 @@ NSString * const kShareMethodBlueTooth3GP = @"Bluetooth 3GP";
 NSString * const kShareMethodEmbedURL = @"Embed URL Copy";
 
 
-#ifdef DEBUG
-static NSString * const kApiBaseUrl = @"http://staging-analytics.arclight.org";
-#else
 static NSString * const kApiBaseUrl = @"https://analytics.arclight.org";
-#endif
-
 static NSString * const kApiPlayEndpoint = @"/VideoPlayEvent/";
 static NSString * const kApiShareEndpoint = @"/ShareEvent/";
 
@@ -59,7 +54,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
 
 #pragma mark - Event Tracker
 
-@interface EventTracker() <CLLocationManagerDelegate>
+@interface EventTracker() <CLLocationManagerDelegate, NSURLSessionTaskDelegate>
 @property(nonatomic, strong) NSString *apiKey;
 @property(nonatomic, strong) NSString *appDomain;
 @property(nonatomic, strong) NSString *appName;
@@ -73,7 +68,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
 @property(assign) BOOL loggingEnabled;
 @property(nonatomic, strong) JFMReachability *hostReachability;
 @property(nonatomic, assign) UIBackgroundTaskIdentifier syncTaskID;
-@property(nonatomic, strong) NSString *baseUrl;
+@property(atomic, strong) NSURLSession *uploadSession;
 @end
 
 @implementation EventTracker
@@ -100,12 +95,6 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
          Observe the kNetworkReachabilityChangedNotification. When that notification is posted, the method reachabilityChanged will be called.
          */
         [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(reachabilityChanged:) name:kJFMReachabilityChangedNotification object:nil];
-        
-        // Determine current reachability status
-        self.hostReachability = [JFMReachability reachabilityWithHostName:kReachabilityHostName];
-        // Monitor reachability events
-        [self.hostReachability startNotifier];
-        [self updateInterfaceWithReachability:self.hostReachability];
     }
     return self;
 }
@@ -117,55 +106,61 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
 }
 
 + (void) initializeWithApiKey:(NSString *) apiKey appDomain:(NSString *) appDomain appName:(NSString *) appName appVersion:(NSString *) appVersion isProduction:(BOOL) isProd {
-  [[EventTracker sharedInstance] setApiKey:apiKey];
-  [[EventTracker sharedInstance] setAppDomain:appDomain];
-  [[EventTracker sharedInstance] setAppName:appName];
-  [[EventTracker sharedInstance] setAppVersion:appVersion];
-  if (isProd) {
-    [[EventTracker sharedInstance] setBaseUrl:@"https://analytics.arclight.org"];
-  } else {
-    [[EventTracker sharedInstance] setBaseUrl:@"http://staging-analytics.arclight.org"];
-  }
-  [[EventTracker sharedInstance] initLocationManager];
+    [self initializeWithApiKey:apiKey appDomain:appDomain appName:appName appVersion:appVersion isProduction:isProd trackLocation:YES];
 }
 
 + (void) initializeWithApiKey:(NSString *) apiKey appDomain:(NSString *) appDomain appName:(NSString *) appName appVersion:(NSString *) appVersion isProduction:(BOOL) isProd trackLocation:(BOOL) trackLocation {
-  if (!trackLocation) {
-    [[EventTracker sharedInstance] setApiKey:apiKey];
-    [[EventTracker sharedInstance] setAppDomain:appDomain];
-    [[EventTracker sharedInstance] setAppName:appName];
-    [[EventTracker sharedInstance] setAppVersion:appVersion];
-    if (isProd) {
-      [[EventTracker sharedInstance] setBaseUrl:@"https://analytics.arclight.org"];
-    } else {
-      [[EventTracker sharedInstance] setBaseUrl:@"http://staging-analytics.arclight.org"];
+    EventTracker *tracker = [self sharedInstance];
+    @synchronized (tracker) {
+        [tracker.locationManager stopUpdatingLocation];
+        tracker.locationManager.delegate = nil;
+        tracker.locationManager = nil;
+        [tracker.hostReachability stopNotifier];
+        tracker.hostReachability = nil;
+
+        // Submitted production requests can finish. No new requests may use that session.
+        [tracker.uploadSession finishTasksAndInvalidate];
+        tracker.uploadSession = nil;
+        tracker.apiKey = nil;
+        if (!isProd || !apiKey.length) {
+            return;
+        }
+
+        tracker.appDomain = appDomain;
+        tracker.appName = appName;
+        tracker.appVersion = appVersion;
+        tracker.apiKey = [apiKey copy];
+        if (trackLocation) {
+            [tracker initLocationManager];
+        } else {
+            NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+            [self setLatitude:[defaults floatForKey:kUserDefaultLastKnownLatitude]
+                    longitude:[defaults floatForKey:kUserDefaultLastKnownLongitude]];
+        }
+        tracker.uploadSession = [NSURLSession sessionWithConfiguration:[tracker sessionConfiguration]
+                                                             delegate:tracker delegateQueue:nil];
+        [tracker startMonitoring];
     }
-    
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    float lastLat = ([defaults floatForKey:kUserDefaultLastKnownLatitude]) ? [defaults floatForKey:kUserDefaultLastKnownLatitude] : 0;
-    float lastLong = ([defaults floatForKey:kUserDefaultLastKnownLongitude]) ? [defaults floatForKey:kUserDefaultLastKnownLongitude] : 0;
-    [self setLatitude:lastLat longitude: lastLong];
-  } else {
-    [self initializeWithApiKey:apiKey appDomain:appDomain appName:appName appVersion:appVersion isProduction:isProd];
-  }
 }
 
 + (void) applicationDidBecomeActive
 {
-    [[[EventTracker sharedInstance] locationManager] startUpdatingLocation];
-    // Sync when the app becomes active
-    [[EventTracker sharedInstance] syncEvents];
+    EventTracker *tracker = [self sharedInstance];
+    [tracker.locationManager startUpdatingLocation];
+    [tracker syncEvents];
 }
 
 + (void) setLoggingEnabled: (BOOL)loggingEnabled
 {
-    [EventTracker sharedInstance].loggingEnabled = loggingEnabled;
+    [self sharedInstance].loggingEnabled = loggingEnabled;
 }
 
 + (void) setLatitude:(float)latitude longitude:(float)longitude
 {
-  [EventTracker sharedInstance].latitude = latitude;
-  [EventTracker sharedInstance].longitude = longitude;
+  EventTracker *tracker = [self sharedInstance];
+  if (!tracker.apiKey) return;
+  tracker.latitude = latitude;
+  tracker.longitude = longitude;
   
   // update the last known location
   NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -174,7 +169,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
   [defaults synchronize];
   
   // Update any events with the new location in case they were recorded while offline
-  [[EventTracker sharedInstance] updateLocationForEvents];
+  [tracker updateLocationForEvents];
 }
 
 + (void) trackPlayEventWithRefID:(NSString *) refID apiSessionID:(NSString *) apiSessionID streaming:(BOOL) streaming mediaViewTimeInSeconds:(float) seconds mediaEngagementOver75Percent:(BOOL) mediaEngagementOver75Percent
@@ -195,11 +190,9 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
 
 + (void) trackPlayEventWithRefID:(NSString *) refID apiSessionID:(NSString *) apiSessionID streaming:(BOOL) streaming mediaViewTimeInSeconds:(float) seconds mediaEngagementOver75Percent:(BOOL) mediaEngagementOver75Percent extraParams:(NSDictionary *)extraParams customParams:(NSDictionary *)customParams {
     
-    if(![[EventTracker sharedInstance] apiKey])
-    {
-        [[EventTracker sharedInstance] logMessage: @"Error: Event tracker API key not set. Tracking events will not be logged."];
-        return;
-    }
+    EventTracker *tracker = [self sharedInstance];
+    NSURLSession *session = tracker.uploadSession;
+    if (!session) return;
     
     NSTimeInterval timestamp = [[NSDate date] timeIntervalSince1970];
     
@@ -207,18 +200,18 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     NSString *eventUUID = [[NSUUID UUID] UUIDString];
     
     NSString *type = kType;
-    float latitude = [[EventTracker sharedInstance] latitude];
-    float longitude = [[EventTracker sharedInstance] longitude];
+    float latitude = [tracker latitude];
+    float longitude = [tracker longitude];
     BOOL hasLocationData = latitude > 0 || longitude > 0;
     
     NSString *deviceFamily = kDeviceFamily;
-    NSString *deviceName = [[EventTracker sharedInstance] getDeviceType];
+    NSString *deviceName = [tracker getDeviceType];
     
     NSString *deviceOS = [NSString stringWithFormat:@"%@ %@",@"iOS",
                           [[UIDevice currentDevice] systemVersion]];
-    NSString *domain = [[EventTracker sharedInstance] appDomain];
-    NSString *appName = [[EventTracker sharedInstance] appName];
-    NSString *appVersion = [[EventTracker sharedInstance] appVersion];
+    NSString *domain = [tracker appDomain];
+    NSString *appName = [tracker appName];
+    NSString *appVersion = [tracker appVersion];
     
     NSString *deviceType =  UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad ? @"tablet" : @"handheld";
     
@@ -273,7 +266,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     }
     else
     {
-        [[EventTracker sharedInstance] logMessage: @"Error: Event tracker refId or mediaComponentId and languageId not set. Tracking events will not be logged."];
+        [tracker logMessage: @"Error: Event tracker refId or mediaComponentId and languageId not set. Tracking events will not be logged."];
         return;
     }
     
@@ -287,13 +280,15 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     event.request = [eventDictionary mutableCopy];
     event.timestamp = timestamp;
     
-    if([[EventTracker sharedInstance] insertEvent:event])
-    {
-        [[EventTracker sharedInstance] logMessage: [NSString stringWithFormat: @"successfully added event with dict: %@", eventDictionary]];
+    @synchronized (tracker) {
+        if (session != tracker.uploadSession) return;
+        if ([tracker insertEvent:event]) {
+            [tracker logMessage: [NSString stringWithFormat: @"successfully added event with dict: %@", eventDictionary]];
+        }
     }
     
     // Attempt a sync on event insert
-    [[EventTracker sharedInstance] syncEvents];
+    [tracker syncEvents];
 }
 
 + (void) trackShareEventFromShareMethod:(NSString *) shareMethod
@@ -316,11 +311,9 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
                            apiSessionID:(NSString *) apiSessionID
                             extraParams:(NSDictionary *)extraParams customParams: (NSDictionary*)customParams
 {
-    if(![[EventTracker sharedInstance] apiKey])
-    {
-        [[EventTracker sharedInstance] logMessage: @"Error: Event tracker API key not set. Tracking events will not be logged."];
-        return;
-    }
+    EventTracker *tracker = [self sharedInstance];
+    NSURLSession *session = tracker.uploadSession;
+    if (!session) return;
     
     NSTimeInterval timestamp = [[NSDate date] timeIntervalSince1970];
     
@@ -328,15 +321,15 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     NSString *eventUUID = [[NSUUID UUID] UUIDString];
     
     NSString *type = kType;
-    float latitude = [[EventTracker sharedInstance] latitude];
-    float longitude = [[EventTracker sharedInstance] longitude];
+    float latitude = [tracker latitude];
+    float longitude = [tracker longitude];
     
     NSString *deviceFamily = kDeviceFamily;
-    NSString *deviceName = [[EventTracker sharedInstance] getDeviceType];
+    NSString *deviceName = [tracker getDeviceType];
     NSString *deviceOS = [NSString stringWithFormat:@"%@ %@",@"iOS",
                           [[UIDevice currentDevice] systemVersion]];
-    NSString *appName = [[EventTracker sharedInstance] appName];
-    NSString *appVersion = [[EventTracker sharedInstance] appVersion];
+    NSString *appName = [tracker appName];
+    NSString *appVersion = [tracker appVersion];
     
     NSString *deviceType =  UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad ? @"tablet" : @"handheld";
     
@@ -377,7 +370,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     }
     else
     {
-        [[EventTracker sharedInstance] logMessage: @"Error: Event tracker refId or mediaComponentId and languageId not set. Tracking events will not be logged."];
+        [tracker logMessage: @"Error: Event tracker refId or mediaComponentId and languageId not set. Tracking events will not be logged."];
         return;
     }
     
@@ -386,10 +379,17 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     }
     
     
-    [[EventTracker sharedInstance] postSharedEvent:eventDictionary];
+    [tracker postSharedEvent:eventDictionary session:session];
 }
 
 #pragma mark - Reachability setup
+
+- (void)startMonitoring
+{
+    self.hostReachability = [JFMReachability reachabilityWithHostName:kReachabilityHostName];
+    [self.hostReachability startNotifier];
+    [self updateInterfaceWithReachability:self.hostReachability];
+}
 
 /*
  * Called by Reachability whenever status changes.
@@ -425,19 +425,19 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
 #pragma mark - sqlite
 
 /**
- * Fetches the path to the databse. The database is sqlite and lives in the caches directory of the application
+ * Returns the SQLite path for the production queue.
  *
- * @return string representing the path to the cache database
+ * @return path to the production database
  */
 - (NSString *) databasePath
 {
-    NSArray *dirPaths = NSSearchPathForDirectoriesInDomains
-    (NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *cachesDir = dirPaths[0];
-    // Build the path to the database file
-    NSString *databasePath = [[NSString alloc] initWithString:
-                              [cachesDir stringByAppendingPathComponent: @"event_tracker.sqlite"]];
-    return databasePath;
+    // Older queues have no environment marker. Never replay or delete those rows.
+    return [[self databaseDirectory] stringByAppendingPathComponent:@"event_tracker_production.sqlite"];
+}
+
+- (NSString *)databaseDirectory
+{
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
 }
 
 - (BOOL) databaseExists
@@ -650,7 +650,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
  * we need to power down the GPS and store the location.
  */
 - (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray<CLLocation *> *)locations {
-  if (locations.lastObject) {
+  if (manager == self.locationManager && locations.lastObject) {
     CLLocation *newLocation = locations.lastObject;
     self.latitude = newLocation.coordinate.latitude;
     self.longitude = newLocation.coordinate.longitude;
@@ -673,6 +673,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
  */
 - (void) locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error
 {
+    if (manager != self.locationManager) return;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     self.latitude = [defaults floatForKey:kUserDefaultLastKnownLatitude];
     self.longitude = [defaults floatForKey:kUserDefaultLastKnownLongitude];
@@ -684,67 +685,84 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
 
 #pragma mark - Web Interface
 
+- (NSURLSessionConfiguration *)sessionConfiguration
+{
+    return [NSURLSessionConfiguration defaultSessionConfiguration];
+}
+
+// Never forward event data or credentials to a redirect destination.
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+                    newRequest:(NSURLRequest *)request
+             completionHandler:(void (^)(NSURLRequest *))completionHandler
+{
+    completionHandler(nil);
+}
+
+- (BOOL)postData:(NSData *)data toEndpoint:(NSString *)endpoint
+         session:(NSURLSession *)session
+      completion:(void (^)(NSData *, NSURLResponse *, NSError *))completion
+{
+    @synchronized (self) {
+        // Only the current production session may start another upload.
+        if (!session || session != self.uploadSession) {
+            return NO;
+        }
+        NSURLComponents *url = [NSURLComponents componentsWithString:kApiBaseUrl];
+        url.path = endpoint;
+        url.queryItems = @[[NSURLQueryItem queryItemWithName:@"apiKey" value:self.apiKey]];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url.URL
+                                                             cachePolicy:NSURLRequestReloadIgnoringCacheData
+                                                         timeoutInterval:60.0];
+        request.HTTPMethod = @"POST";
+        [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+        request.HTTPBody = data;
+        [[session dataTaskWithRequest:request completionHandler:completion] resume];
+        return YES;
+    }
+}
+
 - (void) syncEvents
 {
-    if (self.syncing) {
-        // a sync operation is already in progress
-        return;
+    NSURLSession *session;
+    NSArray *events;
+    @synchronized (self) {
+        session = self.uploadSession;
+        if (!session || self.syncing) return;
+        events = [self eventsIncludingWithLocationData:YES];
+        if (!events.count) return;
+        self.syncing = YES;
     }
-    
-    NSArray *events = [self eventsIncludingWithLocationData: YES];
-    if(![events count]) {
-        return;
-    }
-    
-    self.syncing = YES;
-    
+
     self.syncTaskID = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler: ^{
         [[UIApplication sharedApplication] endBackgroundTask:self.syncTaskID];
         self.syncTaskID = UIBackgroundTaskInvalid;
     }];
     
-    __weak __typeof__(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
         __block NSError *webError;
         __block BOOL recoverable = NO;
+        NSUInteger processed = 0;
         
         for(JFMEvent *event in events)
         {
             NSDictionary *eventData = [NSDictionary dictionaryWithDictionary:event.request];
-            NSArray *events = @[eventData];
-            NSDictionary *body = @{@"events": events};
+            NSDictionary *body = @{@"events": @[eventData]};
             
             NSError *jsonError;
             NSData *postData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonError];
             if (jsonError)
             {
                 webError = jsonError;
+                processed++;
                 [self logMessage: [NSString stringWithFormat: @"Error parsing JSON while trying to post event: %@", [jsonError localizedDescription]]];
                 continue;
             }
             
-            NSString *jsonString = [[NSString alloc] initWithData:postData encoding:NSUTF8StringEncoding];
-            NSData *jsonStringData = [jsonString dataUsingEncoding:NSUTF8StringEncoding];
-            
-            [self logMessage: [NSString stringWithFormat: @"postData.body(JSON) == %@", jsonString]];
-          
-            NSString *bUrl = ([[EventTracker sharedInstance] baseUrl] != 0) ? [[EventTracker sharedInstance] baseUrl] : kApiBaseUrl;
-            NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@%@?apiKey=%@", bUrl, kApiPlayEndpoint,[[EventTracker sharedInstance] apiKey]]];
-            
-            [self logMessage: [NSString stringWithFormat: @"using url %@", url]];
-            
-            NSMutableURLRequest *request = [[NSMutableURLRequest alloc] initWithURL:url cachePolicy:NSURLRequestReloadIgnoringCacheData timeoutInterval:60.0f];
-            
-            [request setHTTPMethod:@"POST"];
-            [request addValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-            [request addValue:@"application/json" forHTTPHeaderField:@"Accept"];
-            [request setHTTPBody:jsonStringData];
-            
-            // Check success from the server
-            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);  // semaphore makes the asynchronous NSURLSession method synchronous
-            
-            [[[NSURLSession sharedSession] dataTaskWithRequest:request
-                                             completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
+            dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+            BOOL started = [self postData:postData toEndpoint:kApiPlayEndpoint session:session
+                               completion:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
                                                  NSHTTPURLResponse *httpResp = (NSHTTPURLResponse*) response;
                                                  
                                                  [self logMessage: [NSString stringWithFormat: @"response code: %d", (int)httpResp.statusCode]];
@@ -774,7 +792,8 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
                                                  else
                                                  {
                                                      // Recoverable errors
-                                                     if(httpResp.statusCode == 502 ||
+                                                     if((httpResp.statusCode >= 300 && httpResp.statusCode < 400) ||
+                                                        httpResp.statusCode == 502 ||
                                                         httpResp.statusCode == 503 ||
                                                         httpResp.statusCode == 504 ||
                                                         httpResp.statusCode == 507 ||
@@ -792,44 +811,35 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
                                                  }
                                                  
                                                  dispatch_semaphore_signal(semaphore);
-                                             }] resume];
-            
+                                             }];
+            if (!started) break;
+
             dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
+            processed++;
         }
-        
-        if(!webError)
-        {
-            [self logMessage: [NSString stringWithFormat: @"deleting synced events %@", events]];
-            // Delete this group of events
-            for (JFMEvent *event in events)
-            {
-                [weakSelf removeEvent:event];
-            }
-        }
-        else
-        {
-            if(events.count && !recoverable) // Unrecoverable error
-            {
-                for (JFMEvent *event in events)
-                {
-                    [weakSelf removeEvent:event];
+
+        // Keep the existing retry policy, but never discard the unsent tail of a batch.
+        @synchronized (self) {
+            if (!webError || !recoverable) {
+                for (NSUInteger index = 0; index < processed; index++) {
+                    [self removeEvent:events[index]];
                 }
             }
-            else
-            {
-                // Do nothing and ignore
-                [self logMessage: [NSString stringWithFormat: @"A recoverable error occurred %@", webError]];
-            }
         }
-        
-        self.syncing = NO;
-        
-        [[UIApplication sharedApplication] endBackgroundTask:self.syncTaskID];
-        self.syncTaskID = UIBackgroundTaskInvalid;
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[UIApplication sharedApplication] endBackgroundTask:self.syncTaskID];
+            self.syncTaskID = UIBackgroundTaskInvalid;
+            @synchronized (self) {
+                self.syncing = NO;
+                // A new production session may have tried to sync while this one was active.
+                if (session != self.uploadSession) [self syncEvents];
+            }
+        });
     });
 }
 
-- (void) postSharedEvent:(NSDictionary*)sharedEventData
+- (void) postSharedEvent:(NSDictionary*)sharedEventData session:(NSURLSession *)session
 {
     __block NSError *webError;
 
@@ -843,27 +853,11 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     {
         webError = jsonError;
         [self logMessage: [NSString stringWithFormat: @"Error parsing JSON while trying to post event: %@", [jsonError localizedDescription]]];
+        return;
     }
     
-    NSString *jsonString = [[NSString alloc] initWithData:postData encoding:NSUTF8StringEncoding];
-    NSData *jsonStringData = [jsonString dataUsingEncoding:NSUTF8StringEncoding];
-    [self logMessage: [NSString stringWithFormat: @"postData.body(JSON) == %@", jsonString]];
-  
-    NSString *bUrl = ([[EventTracker sharedInstance] baseUrl] != 0) ? [[EventTracker sharedInstance] baseUrl] : kApiBaseUrl;
-  
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"%@%@?apiKey=%@", bUrl, kApiShareEndpoint,[[EventTracker sharedInstance] apiKey]]];
-
-    NSMutableURLRequest *request = [[NSMutableURLRequest alloc] initWithURL:url cachePolicy:NSURLRequestReloadIgnoringCacheData timeoutInterval:60.0f];
-    
-    [request setHTTPMethod:@"POST"];
-    [request addValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [request addValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setHTTPBody:jsonStringData];
-    
-    [[[NSURLSession sharedSession] dataTaskWithRequest:request
-         completionHandler:^(NSData * _Nullable data,
-                             NSURLResponse * _Nullable response,
-                             NSError * _Nullable error)
+    [self postData:postData toEndpoint:kApiShareEndpoint session:session
+        completion:^(NSData *data, NSURLResponse *response, NSError *error)
     {
          NSHTTPURLResponse *httpResp = (NSHTTPURLResponse*) response;
          
@@ -891,7 +885,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
          } else {
              [self logMessage:@"non 200 from sharing event"];
          }
-    }] resume];
+    }];
 }
 
 NSString* machineName()
