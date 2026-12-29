@@ -63,6 +63,12 @@ static TestTracker *tracker;
 // Simulate initial reachability without starting a host lookup.
 - (void)startMonitoring { [TestTracker applicationDidBecomeActive]; }
 
+// Keep simulator scheduling of the mock transport independent of background throttling.
+- (dispatch_queue_t)playbackSyncQueue
+{
+    return dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+}
+
 - (NSURLSessionConfiguration *)sessionConfiguration
 {
     NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];

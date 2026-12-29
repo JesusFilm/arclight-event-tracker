@@ -723,6 +723,11 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
     }
 }
 
+- (dispatch_queue_t)playbackSyncQueue
+{
+    return dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
+}
+
 - (void) syncEvents
 {
     NSURLSession *session;
@@ -740,7 +745,7 @@ static NSString * const kUserDefaultLastKnownLongitude = @"kUserDefaultLastKnown
         self.syncTaskID = UIBackgroundTaskInvalid;
     }];
     
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+    dispatch_async([self playbackSyncQueue], ^{
         __block NSError *webError;
         __block BOOL recoverable = NO;
         NSUInteger processed = 0;
