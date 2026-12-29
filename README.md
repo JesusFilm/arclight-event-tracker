@@ -107,8 +107,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 - `appDomain`: Your app's bundle identifier (e.g., "com.companyname.appname")
 - `appName`: The name of your application
 - `appVersion`: The version of your application
-- `isProduction`: Set to `YES` for production, `NO` for staging
+- `isProduction`: Set to `YES` for production. `NO` disables collection, queueing, uploads and location tracking.
 - `trackLocation`: Set to `YES` to track user location, `NO` to disable
+
+The tracker only sends to the production HTTPS endpoint and declines redirects. The deprecated initializer without an environment flag still selects production. Use an explicit flag in test builds.
+
+**Upgrading** — The tracker starts a separate production queue. Earlier versions stored offline plays without an environment label. Those records remain on the device and are never replayed by this version. Switching tracking off lets requests already submitted finish. Remaining production plays stay queued until production tracking resumes.
 
 ### 3. Track Play Events
 

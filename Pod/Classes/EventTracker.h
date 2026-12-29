@@ -45,7 +45,7 @@ extern NSString * const kShareMethodEmbedURL;
  *  @param appDomain  the domain of the application (ie com.companynae). This should be your bundle identifier
  *  @param appName    The name of your application
  *  @param appVersion The version of your application
- *  @param isProd Bool saying if the application is pointed to the production urls or not.
+ *  @param isProd Use YES for production. NO disables event collection, uploads and location tracking.
  */
 + (void) initializeWithApiKey:(NSString *) apiKey appDomain:(NSString *) appDomain appName:(NSString *) appName appVersion:(NSString *) appVersion isProduction:(BOOL) isProd;
 
@@ -56,7 +56,7 @@ extern NSString * const kShareMethodEmbedURL;
  *  @param appDomain  the domain of the application (ie com.companynae). This should be your bundle identifier
  *  @param appName    The name of your application
  *  @param appVersion The version of your application
- *  @param isProd Bool saying if the application is pointed to the production urls or not.
+ *  @param isProd Use YES for production. NO disables event collection, uploads and location tracking.
  *  @param trackLocation Bool saying if the application should track the user's location or not.
  */
 + (void) initializeWithApiKey:(NSString *) apiKey appDomain:(NSString *) appDomain appName:(NSString *) appName appVersion:(NSString *) appVersion isProduction:(BOOL) isProd trackLocation:(BOOL) trackLocation;
@@ -153,7 +153,7 @@ extern NSString * const kShareMethodEmbedURL;
 + (void) setLatitude: (float)latitude longitude: (float)longitude;
 
 /**
- *  Allows you to update the API key for the tracker
+ *  The active production API key, or nil when tracking is disabled.
  */
 @property(nonatomic, readonly) NSString *apiKey;
 

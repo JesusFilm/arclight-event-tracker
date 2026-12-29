@@ -65,7 +65,7 @@ jobs:
       run: |
         xcodebuild clean build \
           -workspace arclight-event-tracker.xcworkspace \
-          -scheme arclight-event-tracker \
+          -scheme TrackerExample \
           -destination 'platform=iOS Simulator,name=iPhone 16,OS=latest' \
           -configuration Debug \
           CODE_SIGN_IDENTITY="" \
@@ -79,7 +79,7 @@ jobs:
       run: |
         xcodebuild test \
           -workspace arclight-event-tracker.xcworkspace \
-          -scheme arclight-event-tracker \
+          -scheme TrackerExample \
           -destination 'platform=iOS Simulator,name=iPhone 16,OS=latest' \
           -configuration Debug \
           CODE_SIGN_IDENTITY="" \
